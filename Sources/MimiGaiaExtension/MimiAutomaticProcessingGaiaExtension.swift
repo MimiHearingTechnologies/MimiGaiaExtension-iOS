@@ -1,4 +1,4 @@
-// ⚠️ GENERATED — do not edit. Synced from MimiFirmwareKit-Swift@1dade11.
+// ⚠️ GENERATED — do not edit. Synced from MimiFirmwareKit-Swift@c64d523.
 
 //
 //  MimiAutomaticProcessingGaiaExtension.swift

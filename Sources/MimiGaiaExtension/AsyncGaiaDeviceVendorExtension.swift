@@ -1,4 +1,4 @@
-// ⚠️ GENERATED — do not edit. Synced from MimiFirmwareKit-Swift@1dade11.
+// ⚠️ GENERATED — do not edit. Synced from MimiFirmwareKit-Swift@c64d523.
 
 //
 //  AsyncGaiaDeviceVendorExtension.swift
@@ -14,14 +14,25 @@ import GaiaBase
 import Packets
 import GaiaLogger
 
-actor AsyncGaiaV3DeviceVendorExtension: @preconcurrency GaiaDeviceVendorExtensionProtocol {
+/// Main-actor isolated, like GaiaSDK itself: the connection's command queue, its acknowledgements and timeouts and the
+/// BLE callbacks that deliver replies all run on the main queue. Sends register their reply and write to the connection
+/// on main, and replies are matched on main, so a reply can never race the send that waits for it. GaiaSDK calls the
+/// protocol methods synchronously and outside any actor: `dataReceived`, `stop` and `didError` run at once when called
+/// on the main thread and hop there in order otherwise. (As an actor, sends ran on the cooperative pool while replies
+/// were matched on main; a late reply racing a retry of the same command resumed a continuation twice.)
+@MainActor
+final class AsyncGaiaV3DeviceVendorExtension: GaiaDeviceVendorExtensionProtocol {
 
     nonisolated(unsafe) static var vendorID: UInt16 = 0x0000 // Overriden in init
+    /// This instance's vendor, matched against replies and written into commands. The static above is shared by every
+    /// instance (the last init wins), so two extensions with different vendors (or tests running in parallel) must not
+    /// read it.
+    nonisolated let vendorID: UInt16
 
     // MARK: - Properties
 
-    private let connection: GaiaDeviceConnectionProtocol
-    private weak var device: GaiaDeviceProtocol?
+    nonisolated(unsafe) private let connection: GaiaDeviceConnectionProtocol   // set once in init; used on main
+    nonisolated(unsafe) private weak var device: GaiaDeviceProtocol?          // set once in init
     private let notificationCenter: NotificationCenter
     private let featureID: UInt8
     private let name: String
@@ -43,13 +54,14 @@ actor AsyncGaiaV3DeviceVendorExtension: @preconcurrency GaiaDeviceVendorExtensio
 
     // MARK: - Initialization
 
-    init(vendorID: UInt16,
+    nonisolated init(vendorID: UInt16,
          featureID: UInt8,
          name: String,
          device: any GaiaDeviceProtocol,
          connection: any GaiaDeviceConnectionProtocol,
          notificationCenter: NotificationCenter) {
         Self.vendorID = vendorID
+        self.vendorID = vendorID
         self.featureID = featureID
         self.name = name
         self.device = device
@@ -71,36 +83,46 @@ actor AsyncGaiaV3DeviceVendorExtension: @preconcurrency GaiaDeviceVendorExtensio
         self.errorContinuation = errorCont
     }
 
-    init(device: any GaiaDeviceProtocol, connection: any GaiaDeviceConnectionProtocol, notificationCenter: NotificationCenter) {
+    nonisolated init(device: any GaiaDeviceProtocol, connection: any GaiaDeviceConnectionProtocol, notificationCenter: NotificationCenter) {
         fatalError("Use init(vendorID:featureID:device:connection:notificationCenter:) instead")
     }
 
     // MARK: - Lifecycle Methods
 
-    func start() {
+    nonisolated func start() {
         // Extension started - perform any initialization here
         LOG(.low, "\(name) started")
     }
 
-    func stop() {
+    nonisolated func stop() {
         // Clean up resources and cancel pending operations
         notificationContinuation?.finish()
         errorContinuation?.finish()
 
         // Cancel all pending commands
-        for (_, continuation) in pendingCommands {
-            continuation.resume(throwing: CancellationError())
+        Self.onMain { [self] in
+            for (_, continuation) in pendingCommands {
+                continuation.resume(throwing: CancellationError())
+            }
+            pendingCommands.removeAll()
+            LOG(.low, "\(name) stopped")
         }
-        pendingCommands.removeAll()
+    }
 
-        LOG(.low, "\(name) stopped")
+    /// Runs `body` on the main actor: at once when called on the main thread, else queued on the main queue (in order).
+    nonisolated private static func onMain(_ body: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(body)
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated(body) }
+        }
     }
 
     // MARK: - Data Reception (Protocol Requirement)
 
-    func dataReceived(_ data: Data) -> Bool {
+    nonisolated func dataReceived(_ data: Data) -> Bool {
         guard let message = GaiaV3GATTPacket(data: data),
-              message.vendorID == Self.vendorID else {
+              message.vendorID == vendorID else {
             return true
         }
 
@@ -112,16 +134,20 @@ actor AsyncGaiaV3DeviceVendorExtension: @preconcurrency GaiaDeviceVendorExtensio
 
         case .response(command: let command, data: let data):
             // Resume the continuation waiting for this command response
-            if let continuation = pendingCommands.removeValue(forKey: command) {
-                continuation.resume(returning: data)
+            Self.onMain { [self] in
+                if let continuation = pendingCommands.removeValue(forKey: command) {
+                    continuation.resume(returning: data)
+                }
             }
             return true // Response received for acknowledged command
 
         case .error(command: let command, errorCode: let errorCode, data: let data):
             // Resume with error for pending command
-            if let continuation = pendingCommands.removeValue(forKey: command) {
-                let error = GaiaCommandError(command: command, errorCode: errorCode, data: data)
-                continuation.resume(throwing: error)
+            Self.onMain { [self] in
+                if let continuation = pendingCommands.removeValue(forKey: command) {
+                    let error = GaiaCommandError(command: command, errorCode: errorCode, data: data)
+                    continuation.resume(throwing: error)
+                }
             }
             return true // Error response received for acknowledged command
 
@@ -131,7 +157,7 @@ actor AsyncGaiaV3DeviceVendorExtension: @preconcurrency GaiaDeviceVendorExtensio
         }
     }
 
-    func didError(_ error: GaiaBase.GaiaError) {
+    nonisolated func didError(_ error: GaiaBase.GaiaError) {
         // Send error through the async stream
         errorContinuation?.yield(error)
     }
@@ -146,7 +172,7 @@ actor AsyncGaiaV3DeviceVendorExtension: @preconcurrency GaiaDeviceVendorExtensio
     /// - Throws: Error if the command fails or times out
     func sendCommand(commandID: UInt16, payload: Data = Data()) async throws -> Data {
         let message = GaiaV3GATTPacket(
-            vendorID: Self.vendorID,
+            vendorID: vendorID,
             featureID: featureID,
             commandID: commandID,
             payload: payload
